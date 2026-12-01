@@ -438,10 +438,6 @@ class Custom3DDataset(Dataset):
         if self.test_mode:
             return self.prepare_test_data(idx)
         while True:
-            # TODO: the following hack is reserved only for debugging
-            # import random
-            # idx = random.randint(0, 500)
-            # idx = 9225
             data = self.prepare_train_data(idx)
             if data is None:
                 idx = self._rand_another(idx)

@@ -19,9 +19,6 @@ data_config = {
     'src_size': (900, 1600),
 
     # Augmentation
-    # 'resize': (-0.06, 0.11),
-    # 'rot': (-5.4, 5.4),
-    # 'flip': True,
     'resize': (-0.00, 0.00),
     'rot': (-0.0, 0.0),
     'flip': False,
@@ -37,14 +34,12 @@ grid_config = {
     'depth': [1.0, 45.0, 0.5],
 }
 
-# voxel_size = [0.1, 0.1, 0.2]
 num_temporal = 1
 multi_adj_frame_id_cfg = (1, num_temporal, 1)
 multi_adj_frame_id_cfg_inference = multi_adj_frame_id_cfg
 num_classes = 18
 occ_size = [200, 200, 16]
 lss_feat_ds = [2, 2, 2] # [z, h, w]
-# priority = [3, 3, 3, 2, 2, 3, 3, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1] # 17 superclasses
 priority = [2, 2, 3, 2, 2, 3, 3, 2, 3, 2, 2, 1, 1, 1, 1, 1, 1]
 depth_pred_home="data/nuscenes/depth_cache/depth_dav2"
 
@@ -58,9 +53,7 @@ model = dict(
     depth_mode="depthanythingv2",
     semantic_model=dict(
         type='SANInVeonEntryTemporal',
-        # model_type='san_vit_large_16',
         model_type='san_vit_b_16',
-        # vocabulary="nuscenes_default",
         vocabulary="nuscenes_brief",
         num_frame=1,
         num_temporal=num_temporal,
@@ -83,15 +76,6 @@ model = dict(
     depth_estimator=dict(
         # DepthAnything-V2 configs
         type='DepthAnythingV2Adaptor',
-        # # Small version
-        # encoder='vits', 
-        # features=64, 
-        # out_channels=[48, 96, 192, 384],
-        # # Base version
-        # encoder='vitb', 
-        # features=128, 
-        # out_channels=[96, 192, 384, 768],
-        # Large version
         encoder='vitl', 
         features=256, 
         out_channels=[256, 512, 1024, 1024],
@@ -106,7 +90,10 @@ model = dict(
         ignore_idx=255,
         grid_config=grid_config,
         mode="nuscenes",
+        priority_ignore_mode='soft',  # 'soft', 'hard' or 'none'
         high_conf_thr=0.99,
+        soft_ignore_min_weight=0.1,
+        stage2_start=2,
         priority=priority,
         ov_class_number=17,
     ),
@@ -133,29 +120,20 @@ train_pipeline = [
         sequential=True,
         data_config=data_config,
         use_depth_input=False,
-        # img_norm_method="clipsan",
-        # depth_img_norm_method="depthanythingv2",
+        img_norm_method="clipsan",
         use_depth_pred=True,
         depth_pred_home=depth_pred_home),
     dict(type='LoadOccGTFromFile'),
     dict(
         type='LoadAnnotationsBEVDepth',
+        grid_config=grid_config,
         bda_aug_conf=bda_aug_conf,
         classes=class_names,
         is_train=True),
-    dict(
-        type='LoadPointsFromFile',
-        coord_type='LIDAR',
-        load_dim=5,
-        use_dim=5,
-        file_client_args=file_client_args),
-    dict(type='PointToMultiViewDepth', downsample=1, grid_config=grid_config),
-    dict(type='PointToMultiViewDepthAdjacent', add_curr=False, grid_config=grid_config),
-    # dict(type='PointToOccPseudoLabel', grid_config=grid_config),
+    dict(type='PointToMultiViewDepthAdjacent', add_curr=True, grid_config=grid_config),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
     dict(
-        type='Collect3D', keys=['img_inputs', 'gt_depth', 'voxel_semantics',
-                                'mask_lidar', 'mask_camera',  
+        type='Collect3D', keys=['img_inputs', 'voxel_semantics', 'mask_camera',
                                 'depth_img_inputs', 'depth_preds'])
 ]
 
@@ -165,12 +143,11 @@ test_pipeline = [
         data_config=data_config,
         sequential=True,
         use_depth_input=True,
-        # img_norm_method="clipsan",
+        img_norm_method="clipsan",
         depth_img_norm_method="depthanythingv2"),
-    # TODO: Remove load gt occ here, it's only used for vis
-    dict(type='LoadOccGTFromFile'),
     dict(
         type='LoadAnnotationsBEVDepth',
+        grid_config=grid_config,
         bda_aug_conf=bda_aug_conf,
         classes=class_names,
         is_train=False),
@@ -197,8 +174,7 @@ test_pipeline = [
                 with_label=False),
             dict(type='Collect3D', keys=['points_indices', 'retrieval_points',
                                          'retrieval_anno',
-                                         'img_inputs', 'depth_img_inputs',
-                                         'voxel_semantics', 'mask_camera'])
+                                         'img_inputs', 'depth_img_inputs'])
         ])
 ]
 
@@ -219,7 +195,7 @@ share_data_config = dict(
     multi_adj_frame_id_cfg=multi_adj_frame_id_cfg,
 )
 
-# !!!! Very Important Config !!! Choose from [train, val, test] to change the POP3D retrieval split.
+# POP-3D retrieval split: train, val or test.
 test_retrieval_split = "test"
 test_data_config = dict(
     pipeline=test_pipeline,
@@ -228,7 +204,7 @@ test_data_config = dict(
     ann_file=data_root + 'bevdetv2-nuscenes_infos_{}.pkl'.format(test_retrieval_split))
 
 data = dict(
-    samples_per_gpu=1,  # with 32 GPU
+    samples_per_gpu=1,
     workers_per_gpu=2,
     train=dict(
         data_root=data_root,
@@ -248,7 +224,6 @@ for key in ['val', 'train', 'test']:
 
 # Optimizer
 find_unused_parameters = False
-# TODO: revise back weight decay
 optimizer = dict(type='AdamW', lr=1e-4, weight_decay=1e-2)
 optimizer_config = dict(grad_clip=dict(max_norm=5, norm_type=2))
 lr_config = dict(
@@ -271,10 +246,8 @@ custom_hooks = [
     ),
 ]
 
-# resume_from='ckpts/depth_pretrain/epoch_22.pth'
 load_from='ckpts/clipsan/SAN_ViT-B.pth'
 revise_keys=[(r'^', 'semantic_model.model.')]
 depth_load_from='ckpts/depth_pretrain/depthanythingv2_pretrain_large.pth'
 depth_revise_keys=[]
 depth_test_time=True
-# fp16 = dict(loss_scale='dynamic')

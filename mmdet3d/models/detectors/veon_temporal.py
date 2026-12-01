@@ -92,8 +92,22 @@ class VeonTemporal(Base3DDetector):
         for name, param in self.semantic_model.model.side_adapter_network.named_parameters():
             param.requires_grad = False
         if self.depth_estimator is not None:
-            for name, param in self.depth_estimator.named_parameters():
-                param.requires_grad = False
+            for module in self.depth_estimator.modules():
+                if (
+                    hasattr(module, "lora_A")
+                    and hasattr(module, "lora_B")
+                    and hasattr(module, "merge_weights")
+                ):
+                    if getattr(module, "merged", False):
+                        raise RuntimeError(
+                            "LoRA weights were merged before freezing."
+                        )
+                    module.merge_weights = False
+
+            for param in self.depth_estimator.parameters():
+                param.requires_grad_(False)
+
+            self.depth_estimator.eval()
 
     def forward_train(self,
                       points=None,
@@ -217,6 +231,16 @@ class VeonTemporal(Base3DDetector):
         adj_metas = [img[8 + 4 * i] for i in range(N_T)] # lidarego2global, lidaregoprev2global_j
         semantic_results = self.pass_semantic_model(img[:7], depth, adj_metas)
 
+        self.nonce += 1
+        if self.retrieval:
+            return [
+                self.compute_single_retrieval(
+                    semantic_results['feat_occ'][b].permute(0, 3, 2, 1),
+                    kwargs['points_indices'][0][b], kwargs['retrieval_points'][0][b],
+                    kwargs['retrieval_anno'][0][b], meta['retrieval_prompt'])
+                for b, meta in enumerate(img_metas)
+            ]
+
         sem_occ = semantic_results['sem_occ']
         bin_occ = semantic_results['bin_occ']
 
@@ -228,28 +252,20 @@ class VeonTemporal(Base3DDetector):
         occ_pred_cls = torch.where(sel_tag, sem_occ_cls, torch.ones_like(sem_occ_cls) * free_idx)
         occ_pred_cls = occ_pred_cls.permute(0, 3, 2, 1).contiguous()
 
-        self.nonce += 1
-        if self.retrieval:
-            occ_res = self.compute_single_retrieval(
-                bin_occ_softmax.squeeze(dim=0).permute(2, 1, 0).contiguous(),
-                semantic_results['feat_occ'].squeeze(dim=0).permute(0, 3, 2, 1).contiguous(),
-                kwargs['points_indices'][0].squeeze(dim=0), kwargs['retrieval_points'][0].squeeze(dim=0),
-                kwargs['retrieval_anno'][0].squeeze(dim=0), img_metas[0]['retrieval_prompt']
-            )
-        else:
-            occ_res = occ_pred_cls.squeeze(dim=0).cpu().numpy().astype(np.uint8)
-        return [occ_res]
+        return list(occ_pred_cls.cpu().numpy().astype(np.uint8))
 
-    
     def estimate_depth(self, depth_input, depth_size):
         B, N, C, H, W = depth_input.shape
         din = depth_input.view(-1, C, H, W)
         dout = self.depth_estimator(din)
-        abs_depth = dout['metric_depth']
-        if (abs_depth.shape[-2], abs_depth.shape[-1]) != depth_size:
-            abs_depth = F.interpolate(abs_depth[:, None], depth_size, mode="bilinear", align_corners=True)
-        _, Co, Ho, Wo = abs_depth.shape
-        dout['metric_depth'] = abs_depth.view(B, N, Co, Ho, Wo).squeeze(dim=2)
+        depth = dout['metric_depth']
+        if depth.ndim == 3:
+            depth = depth.unsqueeze(1)
+        if depth.ndim != 4 or depth.shape[:2] != (B * N, 1):
+            raise ValueError(f'Expected depth [{B * N},1,H,W], got {depth.shape}')
+        if depth.shape[-2:] != depth_size:
+            depth = F.interpolate(depth, depth_size, mode="bilinear", align_corners=True)
+        dout['metric_depth'] = depth.reshape(B, N, *depth_size)
         return dout
 
     def pass_semantic_model(self, img_inputs, depth, adj_metas=None):
@@ -328,29 +344,21 @@ class VeonTemporal(Base3DDetector):
 
         return tp_sum, fp_sum, fn_sum
 
-    def compute_single_retrieval(self, occ_bin, occ_feat, indices, matching_points, anno, prompt=""):
+    def compute_single_retrieval(self, occ_feat, indices, matching_points, anno, prompt=""):
 
-        # Fetch the feat and bin stat from VEON output
-        indices = indices.long()
+        indices = indices.to(device=occ_feat.device, dtype=torch.long)
         points_feat = occ_feat[:, indices[:, 0], indices[:, 1], indices[:, 2]]
-        points_bin = occ_bin[indices[:, 0], indices[:, 1], indices[:, 2]]
 
-        # Retrieval result in all points
-        point_num = points_feat.shape[-1]
-
-        retrieval_embedding = self.semantic_model.model.retrieval_embedding([prompt]).permute(1, 0).contiguous()
-        cosine_score = F.cosine_similarity(points_feat,
-                                           retrieval_embedding.repeat(1, point_num), dim=0)
-        mAP = average_precision_score(anno.cpu().numpy(), cosine_score.cpu().numpy())
-        print(mAP, prompt)
-
-        # Retrieval result in visible points
-        point_num_visible = matching_points.shape[0]
-        points_feat_visible = points_feat[:, matching_points]
-        points_bin_visible = points_bin[matching_points]
-        anno_visible = anno[matching_points]
-        cosine_score_visible = torch.cosine_similarity(points_feat_visible,
-                                                       retrieval_embedding.repeat(1, point_num_visible), dim=0)
-        mAP_visible = average_precision_score(anno_visible.cpu().numpy(), cosine_score_visible.cpu().numpy())
-        ret = {"map": mAP, "map_visible": mAP_visible}
-        return ret
+        embedding = self.semantic_model.model.retrieval_embedding([prompt])
+        scores = F.cosine_similarity(points_feat, embedding.T, dim=0).cpu()
+        labels = anno.cpu().reshape(-1)
+        visible = matching_points.cpu().reshape(-1)
+        if visible.dtype != torch.bool:
+            visible = visible.long()
+        if labels.numel() != scores.numel():
+            raise ValueError('POP-3D needs one label per point')
+        return {
+            'map': average_precision_score(labels.numpy(), scores.numpy()),
+            'map_visible': average_precision_score(
+                labels[visible].numpy(), scores[visible].numpy()),
+        }

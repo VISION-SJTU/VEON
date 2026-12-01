@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import argparse
 import pickle
 
 import numpy as np
@@ -6,7 +7,10 @@ from nuscenes import NuScenes
 from nuscenes.utils.data_classes import Box
 from pyquaternion import Quaternion
 
-from tools.data_converter import nuscenes_converter as nuscenes_converter
+if __package__:
+    from .data_converter import nuscenes_converter
+else:
+    from data_converter import nuscenes_converter
 
 map_name_from_general_to_detection = {
     'human.pedestrian.adult': 'pedestrian',
@@ -133,17 +137,16 @@ def add_ann_adj_info(extra_tag):
 
 
 if __name__ == '__main__':
-    dataset = 'nuscenes'
-    version = 'v1.0'
-    train_version = f'{version}-trainval'
-    # train_version = f'{version}-valtest'
-    root_path = './data/nuscenes'
+    parser = argparse.ArgumentParser(description='Prepare nuScenes info files for BEVDet.')
+    parser.add_argument('--test', action='store_true',
+                        help='Prepare only the nuScenes test split for retrieval.')
+    args = parser.parse_args()
     extra_tag = 'bevdetv2-nuscenes'
     nuscenes_data_prep(
-        root_path=root_path,
+        root_path='./data/nuscenes',
         info_prefix=extra_tag,
-        version=train_version,
+        version='v1.0-test' if args.test else 'v1.0-trainval',
         max_sweeps=0)
 
-    print('add_ann_infos')
-    add_ann_adj_info(extra_tag)
+    if not args.test:
+        add_ann_adj_info(extra_tag)

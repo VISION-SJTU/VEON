@@ -135,5 +135,6 @@ class NuScenesDatasetRetrieval(NuScenesDataset):
         x.title = 'POP3D Retrieval Benchmark'
         x.add_row(["Ours", mAP_avg, visible_mAP_avg])
 
-        return x
+        print(x)
+        return {'mAP': float(np.mean(map)), 'mAP_visible': float(np.mean(map_visible))}
 

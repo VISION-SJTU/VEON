@@ -57,7 +57,8 @@ class NuScenesDatasetOccpancy(NuScenesDataset):
         """
         input_dict = super(NuScenesDatasetOccpancy, self).get_data_info(index)
         # standard protocol modified from SECOND.Pytorch
-        input_dict['occ_gt_path'] = self.data_infos[index]['occ_path']
+        if 'occ_path' in self.data_infos[index]:
+            input_dict['occ_gt_path'] = self.data_infos[index]['occ_path']
         return input_dict
 
     def evaluate(self, occ_results, runner=None, show_dir=None, **eval_kwargs):
@@ -83,7 +84,8 @@ class NuScenesDatasetOccpancy(NuScenesDataset):
                 mmcv.imwrite(np.concatenate([gt_vis, pred_vis], axis=1),
                              os.path.join(show_dir + "%d.jpg"%index))
 
-        return self.occ_eval_metrics.count_miou()
+        _, iou, _ = self.occ_eval_metrics.count_miou()
+        return {'mIoU': float(np.nanmean(iou[:-1]) * 100)}
 
     def vis_occ(self, semantics):
         # simple visualization of result in BEV

@@ -1,20 +1,8 @@
-import numpy as np
-import os
-from pathlib import Path
-from tqdm import tqdm
-import pickle as pkl
-import argparse
-import time
-import torch
-import sys, platform
-from sklearn.neighbors import KDTree
-from termcolor import colored
-from pathlib import Path
-from copy import deepcopy
 from functools import reduce
 
-np.seterr(divide='ignore', invalid='ignore')
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+import numpy as np
+from sklearn.neighbors import KDTree
+from termcolor import colored
 
 
 def pcolor(string, color, on_color=None, attrs=None):
@@ -104,17 +92,14 @@ class Metric_mIoU():
         )
 
     def per_class_iu(self, hist):
-
-        return np.diag(hist) / (hist.sum(1) + hist.sum(0) - np.diag(hist))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return np.diag(hist) / (hist.sum(1) + hist.sum(0) - np.diag(hist))
 
     def compute_mIoU(self, pred, label, n_classes):
         hist = np.zeros((n_classes, n_classes))
         new_hist, correct, labeled = self.hist_info(n_classes, pred.flatten(), label.flatten())
         hist += new_hist
         mIoUs = self.per_class_iu(hist)
-        # for ind_class in range(n_classes):
-        #     print(str(round(mIoUs[ind_class] * 100, 2)))
-        # print('===> mIoU: ' + str(round(np.nanmean(mIoUs) * 100, 2)))
         return round(np.nanmean(mIoUs) * 100, 2), hist
 
 
@@ -130,19 +115,16 @@ class Metric_mIoU():
             masked_semantics_gt = semantics_gt
             masked_semantics_pred = semantics_pred
 
-            # # pred = np.random.randint(low=0, high=17, size=masked_semantics.shape)
         _, _hist = self.compute_mIoU(masked_semantics_pred, masked_semantics_gt, self.num_classes)
         self.hist += _hist
 
     def count_miou(self):
         mIoU = self.per_class_iu(self.hist)
-        # assert cnt == num_samples, 'some samples are not included in the miou calculation'
         print(f'===> per class IoU of {self.cnt} samples:')
         for ind_class in range(self.num_classes-1):
             print(f'===> {self.class_names[ind_class]} - IoU = ' + str(round(mIoU[ind_class] * 100, 2)))
 
         print(f'===> mIoU of {self.cnt} samples: ' + str(round(np.nanmean(mIoU[:self.num_classes-1]) * 100, 2)))
-        # print(f'===> sample-wise averaged mIoU of {cnt} samples: ' + str(round(np.nanmean(mIoU_avg), 2)))
 
         return self.class_names, mIoU, self.cnt
 
@@ -176,8 +158,6 @@ class Metric_FScore():
 
 
     def voxel2points(self, voxel):
-        # occIdx = torch.where(torch.logical_and(voxel != FREE, voxel != NOT_OBSERVED))
-        # if isinstance(voxel, np.ndarray): voxel = torch.from_numpy(voxel)
         mask = np.logical_not(reduce(np.logical_or, [voxel == self.void[i] for i in range(len(self.void))]))
         occIdx = np.where(mask)
 
@@ -189,7 +169,6 @@ class Metric_FScore():
 
     def add_batch(self,semantics_pred,semantics_gt,mask_lidar,mask_camera ):
 
-        # for scene_token in tqdm(preds_dict.keys()):
         self.cnt += 1
 
         if self.use_image_mask:

@@ -742,10 +742,6 @@ class PointToMultiViewDepth(object):
                 depth < self.grid_config['depth'][1]) & (
                     depth >= self.grid_config['depth'][0])
 
-        # abq = (coor[:, 0] >= 0) & (coor[:, 0] < width) & (
-        #         coor[:, 1] >= 0) & (coor[:, 1] < height)
-        # print(kept1.shape[0], kept1.sum(), abq.sum())
-
         coor, depth = coor[kept1], depth[kept1]
         ranks = coor[:, 0] + coor[:, 1] * width
         sort = (ranks + depth / 100.).argsort()
@@ -996,8 +992,7 @@ class RetrievalForPointsIndices(object):
             lidar2lidarego[:3, :3].T) + lidar2lidarego[:3, 3]
 
         x_grid, y_grid, z_grid = self.grid_config['x'], self.grid_config['y'], self.grid_config['z']
-        X, Y, Z = results['mask_camera'].shape if 'mask_camera' in results else \
-            (round((x_grid[1] - x_grid[0]) / x_grid[2]), round((y_grid[1] - y_grid[0]) / y_grid[2]), round((z_grid[1] - z_grid[0]) / z_grid[2]))
+        X, Y, Z = (round((hi - lo) / step) for lo, hi, step in (x_grid, y_grid, z_grid))
         x_indices = np.floor((points_lidar[:, 0] - x_grid[0]) / x_grid[2])
         y_indices = np.floor((points_lidar[:, 1] - y_grid[0]) / y_grid[2])
         z_indices = np.floor((points_lidar[:, 2] - z_grid[0]) / z_grid[2])
@@ -1018,7 +1013,7 @@ def mmlabNormalize(img):
     from mmcv.image.photometric import imnormalize
     mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
     std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
-    to_rgb = True
+    to_rgb = False
     img = imnormalize(np.array(img), mean, std, to_rgb)
     img = torch.tensor(img).float().permute(2, 0, 1).contiguous()
     return img
@@ -1028,7 +1023,7 @@ def clipsanNormalize(img):
     from mmcv.image.photometric import imnormalize
     mean = np.array([122.7709, 116.7460, 104.0937], dtype=np.float32)
     std = np.array([68.5005, 66.6322, 70.3232], dtype=np.float32)
-    to_rgb = True
+    to_rgb = False
     img = imnormalize(np.array(img), mean, std, to_rgb)
     img = torch.tensor(img).float().permute(2, 0, 1).contiguous()
     return img
@@ -1039,7 +1034,7 @@ def midasNormalize(img):
     img = np.array(img) / 255.
     mean = np.array([0.5, 0.5, 0.5], dtype=np.float32)
     std = np.array([0.5, 0.5, 0.5], dtype=np.float32)
-    to_rgb = True
+    to_rgb = False
     img = imnormalize(img, mean, std, to_rgb)
     img = torch.tensor(img).float().permute(2, 0, 1).contiguous()
     return img
@@ -1061,8 +1056,7 @@ def depthanythingNormalize(img):
         PrepareForNet(),
     ])
     raw_image = np.asarray(img)
-    # h, w = raw_image.shape[:2]
-    image = cv2.cvtColor(raw_image, cv2.COLOR_BGR2RGB) / 255.0
+    image = raw_image.astype(np.float32) / 255.0
     
     image = transform({'image': image})['image']
     image = torch.from_numpy(image).float().contiguous()
@@ -1225,7 +1219,7 @@ class PrepareImageInputs(object):
         for cam_name in cam_names:
             cam_data = results['curr']['cams'][cam_name]
             filename = cam_data['data_path']
-            img = Image.open(filename)
+            img = Image.open(filename).convert("RGB")
             post_rot = torch.eye(2)
             post_tran = torch.zeros(2)
 
@@ -1272,7 +1266,7 @@ class PrepareImageInputs(object):
                 for adj_info in results['adjacent']:
                     unique_tokens.append(adj_info['token'] + "-" + cam_name) 
                     filename_adj = adj_info['cams'][cam_name]['data_path']
-                    img_adjacent = Image.open(filename_adj)
+                    img_adjacent = Image.open(filename_adj).convert("RGB")
                     img_adjacent = self.img_transform_core(
                         img_adjacent,
                         resize_dims=resize_dims,
@@ -1301,10 +1295,9 @@ class PrepareImageInputs(object):
                 
                 post_trans.extend(post_trans[:len(cam_names)])
                 post_rots.extend(post_rots[:len(cam_names)])
-                intrins.extend(intrins[:len(cam_names)])
 
-                # align
                 for cam_name in cam_names:
+                    intrins.append(torch.Tensor(adj_info['cams'][cam_name]['cam_intrinsic']))
                     sensor2ego, ego2global = \
                         self.get_sensor_transforms(adj_info, cam_name)
                     sensor2egos.append(sensor2ego)
@@ -1332,7 +1325,8 @@ class PrepareImageInputs(object):
 @PIPELINES.register_module()
 class LoadAnnotationsBEVDepth(object):
 
-    def __init__(self, bda_aug_conf, classes, is_train=True):
+    def __init__(self, bda_aug_conf, classes, is_train=True, grid_config=None):
+        self.grid_config = grid_config
         self.bda_aug_conf = bda_aug_conf
         self.is_train = is_train
         self.classes = classes
@@ -1379,43 +1373,51 @@ class LoadAnnotationsBEVDepth(object):
                                                                            6]
             if flip_dy:
                 gt_boxes[:, 6] = -gt_boxes[:, 6]
-            gt_boxes[:, 7:] = (
-                rot_mat[:2, :2] @ gt_boxes[:, 7:].unsqueeze(-1)).squeeze(-1)
+            if gt_boxes.shape[1] >= 9:
+                gt_boxes[:, 7:9] = (
+                    rot_mat[:2, :2] @ gt_boxes[:, 7:9].unsqueeze(-1)).squeeze(-1)
         return gt_boxes, rot_mat
 
-    def __call__(self, results):
-        if 'anno_infos' in results:
-            gt_boxes, gt_labels = results['ann_infos']
-            gt_boxes, gt_labels = torch.Tensor(gt_boxes), torch.tensor(gt_labels)
-            rotate_bda, scale_bda, flip_dx, flip_dy = self.sample_bda_augmentation()
-            bda_mat = torch.zeros(4, 4)
-            bda_mat[3, 3] = 1
-            gt_boxes, bda_rot = self.bev_transform(gt_boxes, rotate_bda, scale_bda,
-                                                   flip_dx, flip_dy)
-            bda_mat[:3, :3] = bda_rot
-            if len(gt_boxes) == 0:
-                gt_boxes = torch.zeros(0, 9)
-            results['gt_bboxes_3d'] = \
-                LiDARInstance3DBoxes(gt_boxes, box_dim=gt_boxes.shape[-1],
-                                     origin=(0.5, 0.5, 0.5))
-            results['gt_labels_3d'] = gt_labels
-        else:
-            bda_rot = torch.Tensor([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
-            flip_dx, flip_dy = False, False
+    def _warp_occupancy(self, results, bda):
+        """Nearest-neighbor inverse warp in metric XYZ, shared by labels and masks."""
+        if self.grid_config is None:
+            raise ValueError('Occupancy rotation/scaling requires grid_config')
+        shape = results['voxel_semantics'].shape
+        grid = np.array([self.grid_config[axis] for axis in 'xyz'])
+        origin, step = grid[:, 0], grid[:, 2]
+        centers = (np.indices(shape).reshape(3, -1).T + 0.5) * step + origin
+        source = centers @ np.linalg.inv(bda.numpy()).T
+        indices = np.floor((source - origin) / step).astype(np.int64)
+        valid = ((indices >= 0) & (indices < shape)).all(axis=1)
+        sample = tuple(indices[valid].T)
+        for key in ('voxel_semantics', 'mask_lidar', 'mask_camera'):
+            warped = np.full_like(results[key], 255 if key == 'voxel_semantics' else 0)
+            warped.flat[valid] = results[key][sample]
+            results[key] = warped
 
-        imgs, rots, trans, intrins = results['img_inputs'][:4]
-        post_rots, post_trans = results['img_inputs'][4:]
-        results['img_inputs'] = (imgs, rots, trans, intrins, post_rots,
-                                 post_trans, bda_rot)
-        if 'voxel_semantics' in results:
-            if flip_dx:
-                results['voxel_semantics'] = results['voxel_semantics'][::-1,...].copy()
-                results['mask_lidar'] = results['mask_lidar'][::-1,...].copy()
-                results['mask_camera'] = results['mask_camera'][::-1,...].copy()
-            if flip_dy:
-                results['voxel_semantics'] = results['voxel_semantics'][:,::-1,...].copy()
-                results['mask_lidar'] = results['mask_lidar'][:,::-1,...].copy()
-                results['mask_camera'] = results['mask_camera'][:,::-1,...].copy()
+    def __call__(self, results):
+        has_boxes = 'ann_infos' in results
+        has_occ = 'voxel_semantics' in results
+        bda = torch.eye(3)
+        if has_boxes or has_occ:
+            angle, scale, flip_x, flip_y = self.sample_bda_augmentation()
+            gt_boxes, gt_labels = results.get('ann_infos', ([], []))
+            boxes = torch.tensor(np.asarray(gt_boxes), dtype=torch.float32)
+            if not boxes.numel():
+                boxes = torch.zeros(0, 9)
+            boxes, bda = self.bev_transform(boxes, angle, scale, flip_x, flip_y)
+            if has_boxes:
+                results['gt_bboxes_3d'] = LiDARInstance3DBoxes(
+                    boxes, box_dim=boxes.shape[-1], origin=(0.5, 0.5, 0.5))
+                results['gt_labels_3d'] = torch.as_tensor(gt_labels, dtype=torch.long)
+            if has_occ and (angle != 0 or scale != 1):
+                self._warp_occupancy(results, bda)
+            elif has_occ and (flip_x or flip_y):
+                axes = tuple(i for i, flip in enumerate((flip_x, flip_y)) if flip)
+                for key in ('voxel_semantics', 'mask_lidar', 'mask_camera'):
+                    results[key] = np.flip(results[key], axis=axes).copy()
+
+        results['img_inputs'] = (*results['img_inputs'], bda)
         return results
 
 

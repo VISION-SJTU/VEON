@@ -91,7 +91,7 @@ class SANInVeonEntryTemporal(nn.Module):
             Union[dict, None]: the segmentation result
         """
 
-        vocabulary = list(set([v.lower().strip() for v in vocabulary]))
+        vocabulary = list(dict.fromkeys(v.lower().strip() for v in vocabulary))
         # Remove invalid vocabulary
         vocabulary = [v for v in vocabulary if v != ""]
         detailed_description = [v for v in vocabulary if v != ""]

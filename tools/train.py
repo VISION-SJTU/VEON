@@ -43,7 +43,7 @@ def parse_args():
     parser.add_argument(
         '--validate',
         action='store_true',
-        help='whether not to evaluate the checkpoint during training')
+        help='run validation during training')
     group_gpus = parser.add_mutually_exclusive_group()
     group_gpus.add_argument(
         '--gpus',
@@ -93,7 +93,7 @@ def parse_args():
         choices=['none', 'pytorch', 'slurm', 'mpi'],
         default='none',
         help='job launcher')
-    parser.add_argument('--local_rank', type=int, default=0)
+    parser.add_argument('--local-rank', '--local_rank', type=int, default=0)
     parser.add_argument(
         '--autoscale-lr',
         action='store_true',
@@ -159,7 +159,7 @@ def main():
     if args.gpus is None and args.gpu_ids is None:
         cfg.gpu_ids = [args.gpu_id]
 
-    if args.autoscale_lr:
+    if args.autoscale_lr and cfg.model.type != 'VeonDepthCache':
         # apply the linear scaling rule (https://arxiv.org/abs/1706.02677)
         cfg.optimizer['lr'] = cfg.optimizer['lr'] * len(cfg.gpu_ids) / 8
 
@@ -215,8 +215,9 @@ def main():
     cfg.seed = seed
     meta['seed'] = seed
     meta['exp_name'] = osp.basename(args.config)
-    # TODO: Check the test_cfg change here
-    if cfg.get('test_cfg') is not None:
+    # Cached VEON training omits the depth model unless validation needs it.
+    if cfg.get('test_cfg') is not None and not (
+            cfg.model.type == 'VeonTemporal' and args.validate):
         cfg.model.test_cfg = None
     model = build_model(
         cfg.model,

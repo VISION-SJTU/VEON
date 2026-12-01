@@ -140,11 +140,12 @@ class VeonDepthPretrain(Base3DDetector):
         depth_flatten, gt_depth_flatten = depth_ds.view(-1), gt_depth_ds.view(-1)
         valid_tag = gt_depth_flatten < 9225
         depth_flatten, gt_depth_flatten = depth_flatten[valid_tag], gt_depth_flatten[valid_tag]
-        depth_error = torch.abs(depth_flatten - gt_depth_flatten).mean().item()
-        self.avg_depth_error = (self.nonce * self.avg_depth_error + depth_error) / (self.nonce + 1)
-        self.nonce += 1
-        if random.randint(0, 200) >= 200:
-            print(f'current depth error：{depth_error}, average depth error: {self.avg_depth_error}.')
+        if depth_flatten.numel():
+            depth_error = torch.abs(depth_flatten - gt_depth_flatten).mean().item()
+            self.avg_depth_error = (self.nonce * self.avg_depth_error + depth_error) / (self.nonce + 1)
+            if random.randint(0, 200) >= 200:
+                print(f'current depth error：{depth_error}, average depth error: {self.avg_depth_error}.')
+            self.nonce += 1
 
         # Loss
         loss_depth = self.img_view_transformer.get_depth_loss_own(gt_depth_ds, depth_ds, zoe=True, ce=True)
@@ -158,11 +159,14 @@ class VeonDepthPretrain(Base3DDetector):
         B, N, C, H, W = depth_input.shape
         din = depth_input.view(-1, C, H, W)
         dout = self.depth_estimator(din)
-        abs_depth = dout['metric_depth']
-        if (abs_depth.shape[-2], abs_depth.shape[-1]) != depth_size:
-            abs_depth = F.interpolate(abs_depth[:, None], depth_size, mode="bilinear", align_corners=True)
-        _, Co, Ho, Wo = abs_depth.shape
-        dout['metric_depth'] = abs_depth.view(B, N, Co, Ho, Wo).squeeze(dim=2)
+        depth = dout['metric_depth']
+        if depth.ndim == 3:
+            depth = depth.unsqueeze(1)
+        if depth.ndim != 4 or depth.shape[:2] != (B * N, 1):
+            raise ValueError(f'Expected depth [{B * N},1,H,W], got {depth.shape}')
+        if depth.shape[-2:] != depth_size:
+            depth = F.interpolate(depth, depth_size, mode="bilinear", align_corners=True)
+        dout['metric_depth'] = depth.reshape(B, N, *depth_size)
         return dout
 
 

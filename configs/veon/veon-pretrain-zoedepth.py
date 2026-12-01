@@ -19,9 +19,6 @@ data_config = {
     'src_size': (900, 1600),
 
     # Augmentation
-    # 'resize': (-0.06, 0.11),
-    # 'rot': (-5.4, 5.4),
-    # 'flip': True,
     'resize': (-0.00, 0.00),
     'rot': (-0.0, 0.0),
     'flip': False,
@@ -58,7 +55,6 @@ model = dict(
     ),
     depth_estimator=dict(
         # ZoeDepth-NK configs
-        # type='ZoeDepthNK',
         type='ZoeDepthNKAdaptor',
         midas_model_type="DPT_BEiT_L_384",
         backbone="beitl16_384",
@@ -98,7 +94,6 @@ train_pipeline = [
         use_depth_input=True,
         img_norm_method="clipsan",
         depth_img_norm_method="midas"),
-    dict(type='LoadOccGTFromFile'),
     dict(
         type='LoadAnnotationsBEVDepth',
         bda_aug_conf=bda_aug_conf,
@@ -112,9 +107,7 @@ train_pipeline = [
         file_client_args=file_client_args),
     dict(type='PointToMultiViewDepth', downsample=1, grid_config=grid_config),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
-    dict(
-        type='Collect3D', keys=['img_inputs', 'gt_depth', 'voxel_semantics',
-                                'mask_lidar','mask_camera', 'depth_img_inputs'])
+    dict(type='Collect3D', keys=['img_inputs', 'gt_depth', 'depth_img_inputs'])
 ]
 
 test_pipeline = [
@@ -137,7 +130,6 @@ test_pipeline = [
         use_dim=5,
         file_client_args=file_client_args),
     dict(
-        # TODO: Add depth input augmentation here
         type='MultiScaleFlipAug3D',
         img_scale=(512, 1408),
         pts_scale_ratio=1,
@@ -173,7 +165,7 @@ test_data_config = dict(
     ann_file=data_root + 'bevdetv2-nuscenes_infos_val.pkl')
 
 data = dict(
-    samples_per_gpu=1,  # with 32 GPU
+    samples_per_gpu=1,
     workers_per_gpu=2,
     train=dict(
         data_root=data_root,
@@ -193,7 +185,6 @@ for key in ['val', 'train', 'test']:
 
 # Optimizer
 find_unused_parameters = True
-# TODO: revise back weight decay
 optimizer = dict(type='AdamW', lr=1e-4, weight_decay=1e-2)
 optimizer_config = dict(grad_clip=dict(max_norm=5, norm_type=2))
 lr_config = dict(

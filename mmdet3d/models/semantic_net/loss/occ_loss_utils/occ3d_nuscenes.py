@@ -1,11 +1,7 @@
-import random
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-from PIL import Image
-# from mmcv.runner import BaseModule, force_fp32
 from torch.cuda.amp import autocast
 
 semantic_kitti_class_frequencies = np.array(
@@ -155,7 +151,6 @@ def sem_scal_loss(pred, ssc_target, ignore_index=255):
                         )
                     loss_class += loss_specificity
                 loss += loss_class
-                # print(i, loss_class, loss_recall, loss_specificity)
         l = loss / count
         return l
 
@@ -204,6 +199,8 @@ def BCE_BinOcc_Loss(pred, target, class_weights, ignore_index=255):
     target_bin = target.clone()
     target_bin[target < 17] = 0
     target_bin[target == 17] = 1
+    if not (target_bin != ignore_index).any():
+        return pred.sum() * 0
     criterion = nn.CrossEntropyLoss(
         weight=class_weights, ignore_index=ignore_index, reduction="mean"
     )
@@ -228,13 +225,22 @@ def CE_SemOcc_Loss(pred, target, class_weights, ignore_index=255):
 class Proj2Dto3DLoss(nn.Module):
     def __init__(self, grid_config=None, loss_det_weight=1.0, 
                  loss_soft_weight=1.0, ov_class_number=0, 
-                 high_conf_thr=0.99, stage2_start=2, priority=None):
+                 high_conf_thr=0.99, stage2_start=2, priority=None,
+                 priority_ignore_mode='soft', soft_ignore_min_weight=0.1):
         super().__init__()
         self.grid_config = grid_config
         self.loss_det_weight = loss_det_weight
         self.loss_soft_weight = loss_soft_weight
         self.downsample = 1
         self.stage2_start = stage2_start
+        if priority_ignore_mode not in ('soft', 'hard', 'none'):
+            raise ValueError(f'Unknown priority_ignore_mode: {priority_ignore_mode}')
+        if not 0 < soft_ignore_min_weight <= 1:
+            raise ValueError('soft_ignore_min_weight must be in (0, 1]')
+        if priority_ignore_mode == 'soft' and not 0 <= high_conf_thr < 1:
+            raise ValueError('soft mode requires high_conf_thr in [0, 1)')
+        self.priority_ignore_mode = priority_ignore_mode
+        self.soft_ignore_min_weight = soft_ignore_min_weight
         self.high_conf_thr = high_conf_thr
         self.epoch = 0
         self.cosine = nn.CosineSimilarity(dim=1, eps=1e-6)
@@ -243,8 +249,25 @@ class Proj2Dto3DLoss(nn.Module):
         self.additional_cls_weights = torch.tensor(priority)
         
         print("Open-Vocabulary Class Number: {}".format(self.ov_class_number))
-        print(f"Stage 2 start {self.stage2_start}, high conf thr {self.high_conf_thr}, ignore version!")
+        print(f"Priority filtering: {priority_ignore_mode}, start epoch index "
+              f"{stage2_start}, threshold {high_conf_thr}, floor {soft_ignore_min_weight}")
 
+    @torch.no_grad()
+    def _alignment_weights(self, features, teacher_classes, classifier, class_reflection):
+        if self.epoch < self.stage2_start or self.priority_ignore_mode == 'none':
+            return features.new_ones(features.shape[0])
+
+        # The last classifier row is background.
+        scores = features.float() @ classifier[:-1].float().T
+        predicted = scores.argmax(dim=1)
+        similarity = self.cosine(features, classifier[predicted])
+        classes = self._merge_classes_prob(scores, 1, class_reflection).argmax(dim=1)
+        conflict = self.priority[classes] > self.priority[teacher_classes]
+        if self.priority_ignore_mode == 'hard':
+            return (~(conflict & (similarity >= self.high_conf_thr))).to(features.dtype)
+
+        ramp = ((similarity - self.high_conf_thr) / (1 - self.high_conf_thr)).clamp(0, 1)
+        return 1 - (1 - self.soft_ignore_min_weight) * ramp * conflict
 
     def _merge_classes_prob(self, tensor, dim, class_reflection=None):
         dim_length = tensor.shape[dim]
@@ -298,60 +321,18 @@ class Proj2Dto3DLoss(nn.Module):
             coor[:, 1] >= 0) & (coor[:, 1] <= height - 1) & (
                 depth < self.grid_config['depth'][1]) & (
                     depth >= self.grid_config['depth'][0]) & sem_valid
-        # abq = (coor[:, 0] >= 0) & (coor[:, 0] < width) & (
-        #         coor[:, 1] >= 0) & (coor[:, 1] < height)
-        # print(kept1.shape, kept1.sum(), abq.sum())
         coor = coor[kept1]
         coor_raw = coor.clone()
-        coor[:, 0] = (coor[:, 0] / ((width - 1) / 2)) - 1
-        coor[:, 1] = (coor[:, 1] / ((height - 1) / 2)) - 1
+        # Match the endpoint pixel centers used by the LSS frustum.
+        coor[:, 0] = 2 * coor[:, 0] / (width - 1) - 1 if width > 1 else 0
+        coor[:, 1] = 2 * coor[:, 1] / (height - 1) - 1 if height > 1 else 0
         coor_raw = coor_raw[:, [1, 0]]
-        # coor = coor[:, [1, 0]]
-        # coor = torch.rand(coor.shape, device=coor.device) * 2 - 1
 
         map_2d = map_2d[None, :]
         coor_2d = coor[None, None, :]
-        sampled_map = F.grid_sample(map_2d, coor_2d, mode='bilinear', align_corners=False)
+        sampled_map = F.grid_sample(map_2d, coor_2d, mode='bilinear', align_corners=True)
 
         return kept1, sampled_map.squeeze(2).squeeze(0), coor_raw
-
-
-    def visualize_projected_points(self, image, coords_raw, vis_folder="loader/proj_test", tag=""):
-
-        def denormalize_img(x):
-            """Reverses the imagenet normalization applied to the input.
-
-            Args:
-                x (torch.Tensor - shape(3,H,W)): input tensor
-
-            Returns:
-                torch.Tensor - shape(3,H,W): Denormalized input
-            """
-            # mmlab denormalize
-            mean = torch.Tensor([123.675, 116.28, 103.53]).view(3, 1, 1).to(x.device)
-            std = torch.Tensor([58.395, 57.12, 57.375]).view(3, 1, 1).to(x.device)
-            # clipsan denormalize
-            # mean = torch.Tensor([122.7709, 116.7460, 104.0937]).view(3, 1, 1).to(x.device)
-            # std = torch.Tensor([68.5005, 66.6322, 70.3232]).view(3, 1, 1).to(x.device)
-            denorm_tensor = x * std + mean
-            return denorm_tensor
-
-        import os
-        if not os.path.exists(vis_folder):
-            os.makedirs(vis_folder, exist_ok=True)
-        denorm_image = denormalize_img(image)
-        
-        # denorm_img = (denorm_image.cpu().numpy()).astype(np.uint8)
-        # img = Image.fromarray(np.transpose(denorm_img, (1, 2, 0))[:, :, ::-1])
-        # img.save(os.path.join(vis_folder, tag + "_gt.png"))
-
-        coords_raw = torch.round(coords_raw).to(torch.long)
-        coords_raw[:, 0] = torch.clip(coords_raw[:, 0], min=0, max=image.shape[-2] - 1)
-        coords_raw[:, 1] = torch.clip(coords_raw[:, 1], min=0, max=image.shape[-1] - 1)
-        denorm_image[:, coords_raw[:, 0], coords_raw[:, 1]] = 255
-        denorm_img = (denorm_image.cpu().numpy()).astype(np.uint8)
-        img = Image.fromarray(np.transpose(denorm_img, (1, 2, 0))[:, :, ::-1])
-        img.save(os.path.join(vis_folder, tag + "_proj.png"))
 
     def forward(self, pred_feat_occ, sem_seg_2d, sem_embed_2d, 
                 img_inputs, prev_img_inputs=None, voxel_semantics=None,
@@ -373,7 +354,7 @@ class Proj2Dto3DLoss(nn.Module):
         pred_feat_occ = pred_feat_occ.reshape(B, C, -1).permute(0, 2, 1)
         coord_x, coord_y, coord_z = torch.meshgrid(torch.arange(H).to(pred_feat_occ.device),
                                                    torch.arange(W).to(pred_feat_occ.device),
-                                                   torch.arange(Z).to(pred_feat_occ.device))
+                                                   torch.arange(Z).to(pred_feat_occ.device), indexing='ij')
         coord_x = coord_x * self.grid_config['x'][2] + (self.grid_config['x'][0] + self.grid_config['x'][2] / 2)
         coord_y = coord_y * self.grid_config['y'][2] + (self.grid_config['y'][0] + self.grid_config['y'][2] / 2)
         coord_z = coord_z * self.grid_config['z'][2] + (self.grid_config['z'][0] + self.grid_config['z'][2] / 2)
@@ -389,8 +370,10 @@ class Proj2Dto3DLoss(nn.Module):
         spatial_size = (imgs.shape[-2], imgs.shape[-1])
         camera_num = intrins.shape[1]
 
-        loss_det, loss_soft = 0, 0
+        loss_det, loss_soft = pred_feat_occ.sum() * 0, pred_feat_occ.sum() * 0
         for b in range(B):
+            # Undo BEV augmentation before projecting into the original cameras.
+            coord_xyz_lidar = coord_xyz_flatten @ torch.inverse(bda[b]).T
             # Calculate 2D to 3D features and class maps
             loss_cur_dets, loss_cur_softs = [], []
             det_nums, soft_nums = [], []
@@ -405,7 +388,7 @@ class Proj2Dto3DLoss(nn.Module):
                 lidarego2cam = torch.inverse(camego2global[b, cid].matmul(cam2camego[b, cid])).matmul(
                     lidarego2global[b, cid])
                 lidarego2img = cam2img.matmul(lidarego2cam)
-                points_img = coord_xyz_flatten[:, :3].matmul(
+                points_img = coord_xyz_lidar.matmul(
                     lidarego2img[:3, :3].T) + lidarego2img[:3, 3].unsqueeze(0)
                 points_img = torch.cat(
                     [points_img[:, :2] / points_img[:, 2:3], points_img[:, 2:3]], 1)
@@ -415,87 +398,64 @@ class Proj2Dto3DLoss(nn.Module):
                 voxel_semantics_rsp = voxel_semantics[b].reshape(-1)
                 # Here sem_valid use gt_semantics < class_num, it's because in Occ3D-NuScenes, index = 17 means free
                 sem_valid = (voxel_semantics_rsp < class_num) & (voxel_semantics_rsp >= 0)
-                valid_lifted_3d, class_lifted_3d, coor_2d_raw = \
+                valid_lifted_3d, class_lifted_3d, _ = \
                     self.sample_imgfeat_from2d(sem_seg_2d[b, cid], points_img, spatial_size, sem_valid)
                 gt_semantics = voxel_semantics_rsp[valid_lifted_3d]
                 pred_feat_occ_cur = pred_feat_occ[b][valid_lifted_3d].contiguous()
+                if pred_feat_occ_cur.shape[0] == 0:
+                    continue
 
-                # TODO: Visualize projected points
-                # self.visualize_projected_points(imgs[b, cid], coor_2d_raw, tag="proj_curr_{}_{}".format(b, cid))
+                class_indices_3d = class_lifted_3d.argmax(dim=0)
+                class_map_3d_ds = self._merge_classes_prob(
+                    class_lifted_3d, dim=0, class_reflection=class_reflection)
+                class_indices_3d_ds = class_map_3d_ds.argmax(dim=0)
 
-                class_prob_3d = torch.softmax(class_lifted_3d, dim=0)
-                class_indices_3d = torch.max(class_lifted_3d, dim=0).indices
-                restricted_max_indices, restricted_max_probs, default_indices = \
-                    self._onehot_restricted_class(class_prob_3d, gt_semantics, class_reflection)
-                # Stat for correct classes
-                class_map_3d_ds = self._merge_classes_prob(tensor=class_lifted_3d, dim=0,
-                                                           class_reflection=class_reflection)
-                class_indices_3d_ds = torch.max(class_map_3d_ds, dim=0).indices
-
-                # ========================== Calculate Align Loss ===============================
-                sel_soft = torch.logical_or(class_indices_3d_ds == gt_semantics, gt_semantics >= (class_num - self.ov_class_number))
-                if b == B - 1 and cid == camera_num - 1 and sel_soft.shape[0] > 0:
-                    sel_soft[0] = True
-                # Loss for soft classes
+                if self.ov_class_number == 0:
+                    sel_soft = torch.zeros_like(class_indices_3d_ds, dtype=torch.bool)
+                elif self.ov_class_number == class_num:
+                    sel_soft = torch.ones_like(class_indices_3d_ds, dtype=torch.bool)
+                else:
+                    sel_soft = ((class_indices_3d_ds == gt_semantics) |
+                                (gt_semantics >= class_num - self.ov_class_number))
                 sel_det = ~sel_soft
-                if b == B - 1 and cid == camera_num - 1 and sel_det.shape[0] > 0:
-                    sel_det[0] = True
 
-                # For the lifted class
-                class_map_3d_onehot = F.one_hot(restricted_max_indices, num_classes=ov_classifier_weight.shape[0])
-                feat_labels_3d_det = torch.einsum(
-                    'nc,cd->nd', class_map_3d_onehot.float(), ov_classifier_weight).contiguous()
                 num_det_cam = sel_det.sum().item()
                 if num_det_cam:
-                    # Loss without class-aware re-weighting
-                    # loss_det_cam = 1 - self.cosine(feat_labels_3d_det[sel_det], feat_occ_cur[sel_det]).mean()
-
-                    # Loss with class-aware re-weighting
-                    loss_det_cam_each = 1 - self.cosine(feat_labels_3d_det[sel_det], pred_feat_occ_cur[sel_det])
+                    restricted, _, _ = self._onehot_restricted_class(
+                        class_lifted_3d[:, sel_det].softmax(dim=0),
+                        gt_semantics[sel_det], class_reflection)
+                    loss_det_cam_each = 1 - self.cosine(
+                        ov_classifier_weight[restricted], pred_feat_occ_cur[sel_det])
                     one_hot_weight = F.one_hot(gt_semantics[sel_det].long(), num_classes=class_num)
                     each_class_sum = one_hot_weight.sum(dim=0)
                     class_exist_tag = each_class_sum > 0
                     each_class_weight = (1 / each_class_sum[class_exist_tag])
                     each_instance_weight = torch.matmul(one_hot_weight[:, class_exist_tag].float(), each_class_weight)
-                    loss_det_cam = (loss_det_cam_each * each_instance_weight).sum() / \
-                                   (self.additional_cls_weights[class_exist_tag]).sum()
-                    del_weight = 0 if class_num == self.ov_class_number else 1
-                    loss_cur_dets.append(loss_det_cam * del_weight)
+                    loss_det_cam = (loss_det_cam_each * each_instance_weight).sum() / class_exist_tag.sum()
+                    loss_cur_dets.append(loss_det_cam)
                     det_nums.append(num_det_cam)
 
-                class_map_nr_onehot = F.one_hot(class_indices_3d, num_classes=ov_classifier_weight.shape[0])
-                feat_labels_3d_nr = torch.einsum(
-                    'nc,cd->nd', class_map_nr_onehot.float(), ov_classifier_weight).contiguous()
+                    if num_det_cam == pred_feat_occ_cur.shape[0]:
+                        continue
+                    pred_feat_occ_cur = pred_feat_occ_cur[sel_soft]
+                    class_indices_3d_ds = class_indices_3d_ds[sel_soft]
+                    class_indices_3d = class_indices_3d[sel_soft]
 
-                # Priority-Concerned Loss Item Ignorance
-                if self.epoch >= self.stage2_start:
-                    with torch.no_grad():
-                        pred_probs_3d = torch.einsum(
-                            'nc,dc->nd', pred_feat_occ_cur.detach().float(), ov_classifier_weight[:-1, :])
-                        pred_indices_3d = torch.max(pred_probs_3d, dim=1).indices
-                        pred_class_onehot = F.one_hot(pred_indices_3d, num_classes=ov_classifier_weight.shape[0] - 1)
-                        pred_pseudo_gt_feat = torch.einsum(
-                            'nc,cd->nd', pred_class_onehot.float(), ov_classifier_weight[:-1, :]).contiguous()
-                        cosine_distance = self.cosine(pred_feat_occ_cur, pred_pseudo_gt_feat)
-                        pred_class_ds = self._merge_classes_prob(tensor=pred_probs_3d, dim=1,
-                                                                class_reflection=class_reflection)
-                        pred_indices_3d_ds = torch.max(pred_class_ds, dim=1).indices
-                        pred_priority = self.priority[pred_indices_3d_ds]
-                        class_3d_priority = self.priority[class_indices_3d_ds]
-                        high_conf_tag = torch.logical_and(cosine_distance >= self.high_conf_thr, pred_priority > class_3d_priority)
-                        
-                        # ====================== Key Ignore Operation =========================
-                        sel_soft = sel_soft & (~high_conf_tag)
+                weights = self._alignment_weights(
+                    pred_feat_occ_cur, class_indices_3d_ds, ov_classifier_weight, class_reflection)
+                if self.priority_ignore_mode == 'hard':
+                    keep = weights.bool()
+                    pred_feat_occ_cur = pred_feat_occ_cur[keep]
+                    class_indices_3d_ds = class_indices_3d_ds[keep]
+                    class_indices_3d = class_indices_3d[keep]
+                    weights = weights[keep]
 
-                # Soft cosine loss
-                num_soft_cam = sel_soft.sum().item()
+                num_soft_cam = pred_feat_occ_cur.shape[0]
                 if num_soft_cam:
-                    # Loss without class-aware re-weighting
-                    # loss_soft_cam = 1 - self.cosine(feat_map_3d[sel_soft], feat_occ_cur[sel_soft]).mean()
-
-                    # Loss with class-aware re-weighting
-                    loss_soft_cam_each = 1 - self.cosine(feat_labels_3d_nr[sel_soft], pred_feat_occ_cur[sel_soft])
-                    one_hot_weight = F.one_hot(class_indices_3d_ds[sel_soft], num_classes=class_num)
+                    loss_soft_cam_each = 1 - self.cosine(
+                        ov_classifier_weight[class_indices_3d], pred_feat_occ_cur)
+                    loss_soft_cam_each = loss_soft_cam_each * weights
+                    one_hot_weight = F.one_hot(class_indices_3d_ds, num_classes=class_num)
                     each_class_sum = one_hot_weight.sum(dim=0)
                     class_exist_tag = each_class_sum > 0
                     each_class_weight = (1 / each_class_sum[class_exist_tag]) * self.additional_cls_weights[class_exist_tag]
@@ -503,7 +463,6 @@ class Proj2Dto3DLoss(nn.Module):
                     loss_soft_cam = (loss_soft_cam_each * each_instance_weight).sum() / \
                                     (self.additional_cls_weights[class_exist_tag]).sum()
 
-                    # loss_soft_cam = loss_soft_cam_each.mean()
                     loss_cur_softs.append(loss_soft_cam)
                     soft_nums.append(num_soft_cam)
 

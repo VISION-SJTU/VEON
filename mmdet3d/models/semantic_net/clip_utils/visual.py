@@ -152,6 +152,12 @@ class RecWithAttnbiasHead(nn.Module):
             nn.init.normal_(self.sos_token, std=0.02)
             self.frozen_exclude.append("sos_token")
         self._freeze(self.frozen_exclude)
+        for block in self.resblocks:
+            attn = block.attn
+            if (attn.dropout or attn.batch_first or not attn._qkv_same_embed_dim
+                    or attn.bias_k is not None or attn.bias_v is not None or attn.add_zero_attn):
+                raise ValueError('HSA expects sequence-first CLIP attention without dropout')
+            block.hsa_mixture_logit = nn.Parameter(block.attn.in_proj_weight.new_zeros(()))
 
     def _freeze(self, frozen_exclude):
         if "all" in frozen_exclude:
@@ -255,31 +261,48 @@ class RecWithAttnbiasHead(nn.Module):
             formatted_attn_biases = [formatted_attn_biases[0] for _ in self.resblocks]
         return formatted_attn_biases
 
-    def update_remaining_clip_feats(self, clip_outputs, offsets=None, attns=None):
+    @staticmethod
+    def _hsa_block(block, x, bias):
+        attn = block.attn
+        length, batch, channels = x.shape
+        heads = attn.num_heads
+        qkv = F.linear(block.ln_1(x), attn.in_proj_weight, attn.in_proj_bias)
+        q, k, v = (t.reshape(length, batch, heads, -1).permute(1, 2, 0, 3)
+                   for t in qkv.chunk(3, dim=-1))
+        bias = bias.reshape(batch, heads, length, length).to(q.dtype)
+
+        # Some CUDA SDPA kernels cannot backpropagate through the mask alone.
+        if not hasattr(F, 'scaled_dot_product_attention') or (
+                q.is_cuda and bias.requires_grad and not q.requires_grad):
+            scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
+            baseline = scores.softmax(-1) @ v
+            adapted = (scores + bias).softmax(-1) @ v
+        else:
+            baseline = F.scaled_dot_product_attention(q, k, v)
+            adapted = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+
+        alpha = 0.2 * block.hsa_mixture_logit.sigmoid()
+        mixed = baseline + alpha * (adapted - baseline)
+        mixed = mixed.permute(2, 0, 1, 3).reshape(length, batch, channels)
+        x = x + block.ls_1(attn.out_proj(mixed))
+        return x + block.ls_2(block.mlp(block.ln_2(x)))
+
+    def update_remaining_clip_feats(self, clip_outputs, attns):
+        if len(attns) != len(self.resblocks):
+            raise ValueError('Expected one HSA attention bias per CLIP block')
         start_idx = self.first_layer_idx
         cls_token = clip_outputs['{}_cls_token'.format(start_idx)]
         x = clip_outputs[start_idx]
         x = x.reshape(x.shape[0], x.shape[1], -1).permute(2, 0, 1)
         x = torch.cat([cls_token, x], dim=0)
-        for i, resblock in enumerate(self.resblocks, start=start_idx + 1):
-            idx = i - start_idx - 1
-            if offsets is not None:
-                if idx == 0:
-                    x[1:, :, :] = x[1:, :, :] + offsets[0, :, :, :].permute(1, 0, 2)
-                if idx == len(self.resblocks) // 2:
-                    x[1:, :, :] = x[1:, :, :] + offsets[1, :, :, :].permute(1, 0, 2)
-            if attns is not None:
-                new_attn = self.build_attn_bias(attns[idx])
-                x = resblock(x, attn_mask=new_attn)
-            else:
-                x = resblock(x)
+        for i, (resblock, attn) in enumerate(zip(self.resblocks, attns), start=start_idx + 1):
+            x = self._hsa_block(resblock, x, self.build_attn_bias(attn))
             clip_outputs.save(i, x)
         clip_outputs['clip_feat_proj'] = torch.einsum("bchw,cd->bdhw", clip_outputs[len(self.resblocks) + start_idx], self.proj)
         return clip_outputs
 
     def build_attn_bias(self, attn):
         B, num_heads, L, _ = attn.shape
-        new_attn = torch.zeros((B, num_heads, L + 1, L + 1), device=attn.device)
+        new_attn = attn.new_zeros((B, num_heads, L + 1, L + 1))
         new_attn[:, :, 1:, 1:] = attn
-        # new_attn[:, :, 0, 0] = 0
         return new_attn.reshape(B * num_heads, L + 1, L + 1)

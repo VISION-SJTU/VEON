@@ -33,10 +33,12 @@ class OccLossFB(BaseModule):
         use_dice_loss=False,
         grid_config=None,
         mode="nuscenes",
-        high_conf_thr=0.985, 
+        high_conf_thr=0.99,
         stage2_start=2, 
         priority=None,
         ov_class_number=17,
+        priority_ignore_mode='soft',
+        soft_ignore_min_weight=0.1,
     ):
         super(OccLossFB, self).__init__()
 
@@ -80,13 +82,17 @@ class OccLossFB(BaseModule):
         self.empty_idx = empty_idx
         self.ignore_idx = ignore_idx
         self.high_conf_thr = high_conf_thr
-        self.stage2_start= stage2_start
+        self.priority_ignore_mode = priority_ignore_mode
+        self.soft_ignore_min_weight = soft_ignore_min_weight
+        self.stage2_start = stage2_start
         self.priority = priority
         assert mode in ["semkitti", "nuscenes"]
         self.bin_occ_loss = BCE_BinOcc_Loss
-        self.proj2dto3dloss = Proj2Dto3DLoss(ov_class_number=ov_class_number, grid_config=grid_config,
-                                                high_conf_thr=high_conf_thr, stage2_start=stage2_start, 
-                                                priority=priority)
+        self.proj2dto3dloss = Proj2Dto3DLoss(
+            ov_class_number=ov_class_number, grid_config=grid_config,
+            high_conf_thr=high_conf_thr, stage2_start=stage2_start,
+            priority=priority, priority_ignore_mode=priority_ignore_mode,
+            soft_ignore_min_weight=soft_ignore_min_weight)
 
         self.ov_class_number = ov_class_number
 
@@ -97,7 +103,8 @@ class OccLossFB(BaseModule):
         if img_inputs[0].shape[1] > n_cam:
             curr_image, prev_image = self.split_image_style_tensors(img_inputs[0])
             curr_metas, prev_metas =  self.split_image_metas(img_inputs[1:6])
-            curr_additions, prev_additions = img_inputs[6:11], img_inputs[6:7] + img_inputs[11:]
+            curr_additions = list(img_inputs[6:11])
+            prev_additions = [img_inputs[6]] + list(img_inputs[11:])
             curr_image_inputs = [curr_image] + curr_metas + curr_additions
             prev_image_inputs = [prev_image] + prev_metas + prev_additions 
         else:
@@ -157,7 +164,10 @@ class OccLossFB(BaseModule):
     def loss(self, voxel_semantics, mask_camera, semantic_results, meta_info, **kwargs):
         loss_dict = {}
         # loss_dict.update(self.loss_2d_pixel_align(meta_info))
-        # Conversion
+        # Full open vocabulary uses only occupancy, free space and visibility.
+        if self.ov_class_number == self.out_channel - 1:
+            occupied = (voxel_semantics >= 0) & (voxel_semantics < self.empty_idx)
+            voxel_semantics = voxel_semantics.masked_fill(occupied, 0)
         voxel_semantics[mask_camera == 0] = self.ignore_idx
         for index, semantic_result in enumerate(semantic_results):
             loss_dict.update(self.loss_voxel(semantic_result, voxel_semantics, meta_info, tag='c_{}'.format(index)))
@@ -183,13 +193,11 @@ class OccLossFB(BaseModule):
 
     def split_image_style_tensors(self, tensor, n_cam=6):
         B = tensor.shape[0]
-        assert B == 1, "only support batch size = 1"
         reshaped_tensor = tensor.reshape(B, n_cam, -1, *tensor.shape[2:])
         return reshaped_tensor[:, :, 0], reshaped_tensor[:, :, 1]
 
     def split_image_metas(self, img_metas, n_cam=6):
         B = img_metas[0].shape[0]
-        assert B == 1, "only support batch size = 1"
         image_metas_curr, image_metas_prev = [], []
         for i in range(5):
             reshaped_mat = img_metas[i].reshape(B, -1, n_cam, *img_metas[i].shape[2:])

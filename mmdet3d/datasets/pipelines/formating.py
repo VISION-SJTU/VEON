@@ -211,6 +211,11 @@ class DefaultFormatBundle3D(DefaultFormatBundle):
             else:
                 results['points'] = DC(torch.tensor(results['points']))
 
+        # Keep variable-length POP-3D indices and metric targets on the CPU.
+        for key in ['points_indices', 'retrieval_points', 'retrieval_anno']:
+            if key in results:
+                results[key] = DC(to_tensor(results[key]), cpu_only=True)
+
         for key in ['voxels', 'coors', 'voxel_centers', 'num_points']:
             if key not in results:
                 continue

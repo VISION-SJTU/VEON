@@ -36,9 +36,17 @@ class ModelEMA:
             updates (int): counter of EMA updates.
         """
         # Create EMA(FP32)
-        self.ema_model = deepcopy(model).eval()
-        self.ema = self.ema_model.module.module if is_parallel(
-            self.ema_model.module) else self.ema_model.module
+        self.ema_model = deepcopy(model)
+        for module in self.ema_model.modules():
+            if (isinstance(module, torch.nn.Linear) and hasattr(module, 'lora_A')
+                    and not hasattr(module, 'enable_lora')):
+                # Undo any eval-time merge before disabling future merges.
+                module.train(True)
+                module.merge_weights = False
+        self.ema_model.eval()
+        self.ema = self.ema_model
+        while is_parallel(self.ema):
+            self.ema = self.ema.module
         self.updates = updates
         # decay exponential ramp (to help early epochs)
         self.decay = lambda x: decay * (1 - math.exp(-x / 2000))
@@ -51,8 +59,19 @@ class ModelEMA:
             self.updates += 1
             d = self.decay(self.updates)
 
-            msd = model.module.state_dict() if is_parallel(
-                model) else model.state_dict()  # model state_dict
+            while is_parallel(model):
+                model = model.module
+            msd = model.state_dict()
+            # Average W, A and B independently, even if the source is in eval.
+            for name, module in model.named_modules():
+                if (isinstance(module, torch.nn.Linear) and getattr(module, 'merged', False)
+                        and hasattr(module, 'lora_A') and not hasattr(module, 'enable_lora')
+                        and module.r > 0):
+                    key = f'{name}.weight' if name else 'weight'
+                    delta = module.lora_B @ module.lora_A
+                    if module.fan_in_fan_out:
+                        delta = delta.T
+                    msd[key] = msd[key] - delta * module.scaling
             for k, v in self.ema.state_dict().items():
                 if v.dtype.is_floating_point:
                     v *= d

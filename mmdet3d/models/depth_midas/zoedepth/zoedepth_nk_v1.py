@@ -365,7 +365,8 @@ class ZoeDepthNKAdaptor(ZoeDepthNK):
             bias = pt.model.blocks[0].attn.qkv.bias is not None
             block_num = len(pt.model.blocks)
             for block_idx in range(block_num):
-                pt.model.blocks[block_idx].attn.qkv = LoRALinear(in_channels, out_channels, r=lora_r, bias=bias)
+                pt.model.blocks[block_idx].attn.qkv = LoRALinear(
+                    in_channels, out_channels, r=lora_r, bias=bias, merge_weights=False)
 
             # LoRA after BEiT backbone
             for layer in [pt.act_postprocess1[0], pt.act_postprocess2[0],
@@ -373,7 +374,8 @@ class ZoeDepthNKAdaptor(ZoeDepthNK):
                 in_channels = layer.project[0].in_features
                 out_channels = layer.project[0].out_features
                 bias = layer.project[0].bias is not None
-                layer.project[0] = LoRALinear(in_channels, out_channels, r=lora_r, bias=bias)
+                layer.project[0] = LoRALinear(
+                    in_channels, out_channels, r=lora_r, bias=bias, merge_weights=False)
 
             print("LoRA used with r = {}.".format(lora_r))
 
@@ -446,7 +448,7 @@ class ZoeDepthNKAdaptor(ZoeDepthNK):
             # Logit regressors
             # logits_depth = logit_layer(
             #     b_embedding, logits_depth, prev_b_embedding, interpolate=True)
-            # prev_b_embedding = b_embedding
+            prev_b_embedding = b_embedding
 
         last = outconv_activation
 

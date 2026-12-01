@@ -177,6 +177,14 @@ def train_segmentor(model,
     runner.run(data_loaders, cfg.workflow)
 
 
+def build_distributed_model(model, **kwargs):
+    wrapped = MMDistributedDataParallel(model, **kwargs)
+    # MMCV 1.7 reads this legacy PyTorch flag in _run_ddp_forward.
+    if not hasattr(wrapped, '_use_replicated_tensor_module'):
+        wrapped._use_replicated_tensor_module = False
+    return wrapped
+
+
 def train_detector(model,
                    dataset,
                    cfg,
@@ -223,7 +231,7 @@ def train_detector(model,
         find_unused_parameters = cfg.get('find_unused_parameters', False)
         # Sets the `find_unused_parameters` parameter in
         # torch.nn.parallel.DistributedDataParallel
-        model = MMDistributedDataParallel(
+        model = build_distributed_model(
             model.cuda(),
             device_ids=[torch.cuda.current_device()],
             broadcast_buffers=False,
@@ -315,15 +323,65 @@ def train_detector(model,
         cfg.resume_from = resume_from
     if cfg.resume_from:
         runner.resume(cfg.resume_from)
-    if cfg.load_from and cfg.resume_from is None:
-        rk = cfg.revise_keys if 'revise_keys' in cfg else []
-        runner.load_checkpoint(cfg.load_from, revise_keys=rk)
-    # Loading the existing depth net
-    if 'depth_load_from' in cfg:
-        rk = cfg.depth_revise_keys if 'depth_revise_keys' in cfg else []
-        runner.load_checkpoint(cfg.depth_load_from, revise_keys=rk)
-        # runner.load_checkpoint(cfg.depth_load_from)
+    else:
+        # A resumed checkpoint already contains the trained depth network and
+        # matching optimizer state. Pretrained weights only initialize new runs.
+        if cfg.load_from:
+            rk = cfg.revise_keys if 'revise_keys' in cfg else []
+            runner.load_checkpoint(cfg.load_from, revise_keys=rk)
+        if cfg.get('depth_load_from') and (
+                cfg.get('model', {}).get('type') != 'VeonTemporal' or
+                runner.model.module.depth_estimator is not None):
+            rk = cfg.depth_revise_keys if 'depth_revise_keys' in cfg else []
+            runner.load_checkpoint(cfg.depth_load_from, revise_keys=rk)
     runner.run(data_loaders, cfg.workflow)
+
+
+@torch.no_grad()
+def generate_depth_cache(model, dataset, cfg, distributed):
+    from mmcv.runner import Hook
+    from torch.utils.data import Subset
+
+    class CacheProgressHook(Hook):
+        def after_train_iter(self, runner):
+            if self.every_n_iters(runner, cfg.log_config.interval):
+                runner.logger.info(f'Depth cache [{runner.iter + 1}/{runner.max_iters}]')
+
+    logger = get_mmdet_root_logger(log_level=cfg.log_level)
+    model.load_depth_checkpoint(cfg.depth_load_from)
+    rank, world_size = get_dist_info()
+    # Shard without padding so each training sample has a single writer.
+    shard = Subset(dataset, range(rank, len(dataset), world_size))
+    loader = build_mmdet_dataloader(
+        shard, cfg.data.samples_per_gpu, cfg.data.workers_per_gpu,
+        num_gpus=1, dist=False, shuffle=False, drop_last=False)
+    if torch.cuda.is_available():
+        device = torch.cuda.current_device() if distributed else cfg.gpu_ids[0]
+        model = MMDataParallel(model.cuda(device), device_ids=[device])
+    else:
+        model = MMDataParallel(model, device_ids=[])
+    runner = build_runner(
+        cfg.runner, default_args=dict(model=model, work_dir=cfg.work_dir, logger=logger))
+    if rank == 0:
+        runner.register_hook(CacheProgressHook())
+    runner.run([loader], cfg.workflow)
+
+    cache = model.module
+    stats = torch.tensor([cache.written, cache.depth_error_sum, cache.valid_samples],
+                         dtype=torch.float64, device=next(cache.parameters()).device)
+    if distributed:
+        dist.all_reduce(stats)
+    written, error_sum, valid_samples = stats.tolist()
+    if valid_samples:
+        logger.info(f'Mean absolute depth error {error_sum / valid_samples:.4f}')
+    logger.info(f'Depth cache complete. Wrote {int(written)} new maps to '
+                f'{cache.depth_pred_home}')
+
+
+def _exclude_nonpersistent_buffers(module, state_dict, prefix, local_metadata):
+    # MMCV 1.x saves buffers even when registered with persistent=False.
+    for name in module._non_persistent_buffers_set:
+        state_dict.pop(prefix + name, None)
 
 
 def train_model(model,
@@ -338,6 +396,14 @@ def train_model(model,
     Because we need different eval_hook in runner. Should be deprecated in the
     future.
     """
+    if cfg.model.type == 'VeonDepthCache':
+        if isinstance(dataset, (list, tuple)):
+            dataset = dataset[0]
+        return generate_depth_cache(model, dataset, cfg, distributed)
+    if cfg.model.type in ('VeonDepthPretrain', 'VeonTemporal'):
+        for module in model.modules():
+            if module._non_persistent_buffers_set:
+                module._register_state_dict_hook(_exclude_nonpersistent_buffers)
     if cfg.model.type in ['EncoderDecoder3D']:
         train_segmentor(
             model,

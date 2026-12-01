@@ -177,6 +177,7 @@ def _fill_trainval_infos(nusc,
         info = {
             'lidar_path': lidar_path,
             'token': sample['token'],
+            'scene_token': sample['scene_token'],
             'sweeps': [],
             'cams': dict(),
             'lidar2ego_translation': cs_record['translation'],

@@ -7,12 +7,13 @@ import mmcv
 import torch
 from mmcv import Config, DictAction
 from mmcv.cnn import fuse_conv_bn
-from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
+from mmcv.parallel import MMDataParallel
 from mmcv.runner import (get_dist_info, init_dist, load_checkpoint,
                          wrap_fp16_model)
 
 import mmdet
 from mmdet3d.apis import single_gpu_test
+from mmdet3d.apis.train import build_distributed_model
 from mmdet3d.datasets import build_dataloader, build_dataset
 from mmdet3d.models import build_model
 from mmdet.apis import multi_gpu_test, set_random_seed
@@ -31,6 +32,27 @@ try:
     from mmdet.utils import compat_cfg
 except ImportError:
     from mmdet3d.utils import compat_cfg
+
+
+def load_veon_checkpoint(model, filename, cfg):
+    from mmcv.runner import _load_checkpoint
+
+    checkpoint = _load_checkpoint(filename, map_location='cpu')
+    weights = checkpoint['state_dict'].copy()
+    if cfg.get('depth_test_time') and cfg.get('depth_load_from'):
+        # Cached Stage 2 checkpoints can omit the depth branch.
+        depth = _load_checkpoint(cfg.depth_load_from, map_location='cpu')
+        depth_weights = depth['state_dict']
+        expected = {'depth_estimator.' + k for k in model.depth_estimator.state_dict()}
+        unexpected = {k for k in weights if k.startswith('depth_estimator.')} - expected
+        if unexpected:
+            raise RuntimeError(f'Unexpected Stage 2 depth keys: {sorted(unexpected)}')
+        for key in expected:
+            weights.pop(key, None)
+        weights.update({k: v for k, v in depth_weights.items() if k.startswith('depth_estimator.')})
+
+    model.load_state_dict(weights, strict=True)
+    return checkpoint
 
 
 def parse_args():
@@ -116,7 +138,7 @@ def parse_args():
         choices=['none', 'pytorch', 'slurm', 'mpi'],
         default='none',
         help='job launcher')
-    parser.add_argument('--local_rank', type=int, default=0)
+    parser.add_argument('--local-rank', '--local_rank', type=int, default=0)
     args = parser.parse_args()
     if 'LOCAL_RANK' not in os.environ:
         os.environ['LOCAL_RANK'] = str(args.local_rank)
@@ -216,19 +238,16 @@ def main():
     fp16_cfg = cfg.get('fp16', None)
     if fp16_cfg is not None:
         wrap_fp16_model(model)
-    checkpoint = load_checkpoint(model, args.checkpoint, map_location='cpu')
-    # Loading the existing depth net
-    if 'depth_load_from' in cfg and 'depth_test_time' in cfg:
-        rk = cfg.depth_revise_keys if 'depth_revise_keys' in cfg else []
-        load_checkpoint(model, cfg.depth_load_from, map_location='cpu', revise_keys=rk)
+    if cfg.model.type == 'VeonTemporal':
+        checkpoint = load_veon_checkpoint(model, args.checkpoint, cfg)
+    else:
+        checkpoint = load_checkpoint(model, args.checkpoint, map_location='cpu')
+        if 'depth_load_from' in cfg and 'depth_test_time' in cfg:
+            rk = cfg.depth_revise_keys if 'depth_revise_keys' in cfg else []
+            load_checkpoint(model, cfg.depth_load_from, map_location='cpu', revise_keys=rk)
     if args.fuse_conv_bn:
         model = fuse_conv_bn(model)
-    # old versions did not save class info in checkpoints, this walkaround is
-    # for backward compatibility
-    if 'CLASSES' in checkpoint.get('meta', {}):
-        model.CLASSES = checkpoint['meta']['CLASSES']
-    else:
-        model.CLASSES = dataset.CLASSES
+    model.CLASSES = checkpoint.get('meta', {}).get('CLASSES', dataset.CLASSES)
     # palette for visualization in segmentation tasks
     if 'PALETTE' in checkpoint.get('meta', {}):
         model.PALETTE = checkpoint['meta']['PALETTE']
@@ -240,7 +259,7 @@ def main():
         model = MMDataParallel(model, device_ids=cfg.gpu_ids)
         outputs = single_gpu_test(model, data_loader, args.show, args.show_dir)
     else:
-        model = MMDistributedDataParallel(
+        model = build_distributed_model(
             model.cuda(),
             device_ids=[torch.cuda.current_device()],
             broadcast_buffers=False)

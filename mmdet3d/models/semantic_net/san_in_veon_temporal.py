@@ -52,14 +52,15 @@ class SANInVeonTemporal(nn.Module):
         self.clip_visual_extractor = clip_visual_extractor
         self.clip_rec_head = clip_rec_head
         self.ov_classifier = ov_classifier
-        self.ov_classifier_weight = None
+        self.register_buffer('ov_classifier_weight', None, persistent=False)
+        self._vocabulary = None
+        self._classifier_cache_version = None
         # self.criterion = criterion
         self.occ_decoder = occ_decoder
 
     @classmethod
     def from_config(cls, cfg, **kwargs):
 
-        ## end of copy
         model, _, preprocess = open_clip.create_model_and_transforms(
             cfg.MODEL.SAN.CLIP_MODEL_NAME,
             pretrained=cfg.MODEL.SAN.CLIP_PRETRAINED_NAME,
@@ -99,7 +100,7 @@ class SANInVeonTemporal(nn.Module):
                 cfg, clip_visual_extractor.output_shapes
             ),
             'highres_side_adaptor_network': build_hsa_network(
-                cfg, clip_visual_extractor.output_shapes
+                cfg, len(clip_rec_head.resblocks)
             ),
             "ov_classifier": ov_classifier,
             # 'criterion': criterion,
@@ -111,8 +112,7 @@ class SANInVeonTemporal(nn.Module):
         }
 
     def forward(self, images, depth, img_metas, adj_metas):
-        # get classifier weight for each dataset
-        # !! Could be computed once and saved. It will run only once per dataset.
+        self._ensure_classifier_weight()
         B, N, C, H, W = images.shape
         images = images.view(B * N, C, H, W)
 
@@ -125,7 +125,6 @@ class SANInVeonTemporal(nn.Module):
             mask_preds, attn_biases, san_features = self.side_adapter_network(
                 images, clip_image_features
             )
-            # !! Could be optimized to run in parallel.
             mask_embs = [
                 self.clip_rec_head(clip_image_features, attn_bias, normalize=True)
                 for attn_bias in attn_biases
@@ -153,7 +152,8 @@ class SANInVeonTemporal(nn.Module):
         mask_embeds, mask_embeds_prevs = self.split_image_style_tensors(mask_embs[-1], n_cam=n_cam, batch=B)
         images, images_prevs = self.split_image_style_tensors(images, n_cam=n_cam, batch=B)
         img_metas, img_metas_prevs = self.split_image_metas(img_metas, n_cam=n_cam)
-        clip_image_features, clip_image_features_prevs = self.split_clip_outputs(clip_image_features, n_cam=n_cam)
+        clip_image_features, clip_image_features_prevs = self.split_clip_outputs(
+            clip_image_features, n_cam=n_cam, batch=B)
 
         occ_feat_prevs = []
         for tid, (depth_prev, mask_logits_prev, mask_preds_prev, mask_embeds_prev, images_prev, img_metas_prev, clip_image_features_prev) in \
@@ -163,12 +163,17 @@ class SANInVeonTemporal(nn.Module):
                 _, sem_embed_ds_prev = self.semantic_inference_2d_w_embed(mask_logits_prev, mask_embeds_prev, mask_preds_prev)
 
                 # Prepare 3D early feature for previous frame
-                offsets_prev, attns_prev, supp_prev = self.highres_side_adaptor_network(images_prev, clip_image_features_prev)
-                clip_image_features_prev = self.clip_rec_head.update_remaining_clip_feats(clip_image_features_prev, offsets_prev, attns_prev)
-                occ_feat_prev = self.occ_decoder.forward_early(sem_embed_ds_prev, clip_image_features_prev, [supp_prev], depth_prev, img_metas_prev)
+                attns_prev, supp_prev = self.highres_side_adaptor_network(
+                    images_prev, clip_image_features_prev)
+                clip_image_features_prev = self.clip_rec_head.update_remaining_clip_feats(
+                    clip_image_features_prev, attns_prev)
+                occ_feat_prev = self.occ_decoder.forward_early(
+                    sem_embed_ds_prev, clip_image_features_prev, [supp_prev],
+                    depth_prev, img_metas_prev,
+                    reference_ego2global=adj_metas[1 + tid])
 
                 # Occ feat Transform
-                adj_metas_prev = [adj_metas[0], adj_metas[1 + tid]]
+                adj_metas_prev = [adj_metas[0], adj_metas[1 + tid], img_metas[-1]]
                 occ_feat_prev = self.align_after_lss(occ_feat_prev, adj_metas_prev)
                 occ_feat_prevs.append(occ_feat_prev)
 
@@ -176,23 +181,16 @@ class SANInVeonTemporal(nn.Module):
         sem_seg_ds, sem_embed_ds = self.semantic_inference_2d_w_embed(mask_logits, mask_embeds, mask_preds)
         outputs["sem_seg_ds"] = sem_seg_ds
         outputs["sem_embed_ds"] = sem_embed_ds
-        mask_preds = F.interpolate(
-            mask_preds,
-            size=(images.shape[-2], images.shape[-1]),
-            mode="bilinear",
-            align_corners=False,
-        )
-        sem_seg = self.semantic_inference_2d(mask_logits, mask_preds)
-        outputs["sem_seg"] = sem_seg
 
         # Prepare 3D early feature for the current frame
-        offsets, attns, supp = self.highres_side_adaptor_network(images, clip_image_features)
-        clip_image_features = self.clip_rec_head.update_remaining_clip_feats(clip_image_features, offsets, attns)
+        attns, supp = self.highres_side_adaptor_network(images, clip_image_features)
+        clip_image_features = self.clip_rec_head.update_remaining_clip_feats(clip_image_features, attns)
         outputs['clip_feat'] = clip_image_features['clip_feat_proj']
 
         # Inference 3D
-        occ_preds = self.occ_decoder(sem_embed_ds, clip_image_features, [supp], 
-                                     depth, img_metas, occ_feat_prevs)
+        occ_preds = self.occ_decoder(
+            sem_embed_ds, clip_image_features, [supp], depth, img_metas,
+            occ_feat_prevs, reference_ego2global=adj_metas[0])
         feat_occ = F.interpolate(
             occ_preds["feat_occ"],
             size=self.occ_size,
@@ -210,7 +208,7 @@ class SANInVeonTemporal(nn.Module):
         outputs["bin_occ"] = bin_occ
         outputs["feat_occ"] = feat_occ
 
-        reshape_keys = ['clip_feat', 'sem_seg_ds', 'sem_seg', "sem_embed_ds"]
+        reshape_keys = ['clip_feat', 'sem_seg_ds', 'sem_embed_ds']
         for key in reshape_keys:
             if key in outputs:
                 outputs[key] = outputs[key].reshape(B, -1, *outputs[key].shape[1:])
@@ -259,11 +257,34 @@ class SANInVeonTemporal(nn.Module):
         return semocc
 
     def prepare_vocabulary(self, vocabulary):
-        self.ov_classifier_weight = (
-                self.ov_classifier.logit_scale.exp()
-                * self.ov_classifier.get_classifier_by_vocabulary(vocabulary)
-        )
-        self.ov_classifier_weight = self.ov_classifier_weight.clone().detach()
+        self._vocabulary = tuple(vocabulary)
+        self.ov_classifier_weight = None
+        self._ensure_classifier_weight()
+
+    def _ensure_classifier_weight(self):
+        if self._vocabulary is None:
+            raise RuntimeError('Call prepare_vocabulary before running SAN inference.')
+        cache_version = getattr(self.ov_classifier, '_cache_version', None)
+        if (self.ov_classifier_weight is None
+                or self._classifier_cache_version != cache_version):
+            with torch.no_grad():
+                self.ov_classifier_weight = (
+                    self.ov_classifier.logit_scale.exp()
+                    * self.ov_classifier.get_classifier_by_vocabulary(self._vocabulary)
+                ).detach()
+            self._classifier_cache_version = cache_version
+        return self.ov_classifier_weight
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        state_dict.pop(prefix + 'ov_classifier_weight', None)
+        # Child classifier parameters are loaded after this call. Invalidate
+        # here and rebuild on the first forward, once the full load is done.
+        self.ov_classifier_weight = None
+        self._classifier_cache_version = None
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys,
+            unexpected_keys, error_msgs)
 
     def retrieval_embedding(self, vocabulary):
         retrieval_embedding = (
@@ -292,26 +313,21 @@ class SANInVeonTemporal(nn.Module):
             image_metas_prevs[tid].append(img_metas[-1])
         return image_metas_curr, image_metas_prevs
 
-    def split_clip_outputs(self, clip_out, n_cam=6):
-        B = clip_out['0_cls_token'].shape[0]
-        N_T = clip_out['0_cls_token'].shape[1] // n_cam
-        clip_out_curr = ClipOutput(spacial_shape=clip_out.spacial_shape)
-        clip_out_prevs = [ClipOutput(spacial_shape=clip_out.spacial_shape) for tid in range(N_T - 1)]
-        for key in clip_out.keys():
-            tensor = clip_out[key]
-            if isinstance(key, int):
-                reshaped_tensor = tensor.reshape(B, n_cam, -1, *tensor.shape[1:])
-                clip_out_curr[key] = reshaped_tensor[:, :, 0].reshape(B * n_cam, *tensor.shape[1:])
-                for tid in range(N_T - 1):
-                    clip_out_prevs[tid][key] = reshaped_tensor[:, :, 1 + tid].reshape(B * n_cam, *tensor.shape[1:])
-            else:
-                reshaped_tensor = tensor.reshape(B, n_cam, -1, *tensor.shape[2:])
-                clip_out_curr[key] = reshaped_tensor[:, :, 0]
-                for tid in range(N_T - 1):
-                    clip_out_prevs[tid][key] = reshaped_tensor[:, :, 1 + tid]
+    def split_clip_outputs(self, clip_out, n_cam=6, batch=1):
+        total = clip_out['0_cls_token'].shape[1]
+        if batch < 1 or n_cam < 1 or not total or total % (batch * n_cam):
+            raise ValueError(f'Cannot split {total} images into {batch} batches of {n_cam} cameras')
+        n_time = total // (batch * n_cam)
+        frames = [ClipOutput(spacial_shape=clip_out.spacial_shape) for _ in range(n_time)]
+        for key, tensor in clip_out.items():
+            # Spatial maps are [B*N*T,C,H,W], CLS tokens are [1,B*N*T,C].
+            axis = 0 if isinstance(key, int) else 1
+            shape = list(tensor.shape)
+            shape[axis:axis + 1] = [batch * n_cam, n_time]
+            for frame, value in zip(frames, tensor.reshape(shape).unbind(axis + 1)):
+                frame[key] = value
+        return frames[0], frames[1:]
 
-        return clip_out_curr, clip_out_prevs
-    
     def split_image_style_tensors(self, tensor, n_cam=6, batch=1):
         reshaped_tensor = tensor.reshape(batch, n_cam, -1, *tensor.shape[1:])
         N_T = reshaped_tensor.shape[2]
@@ -331,29 +347,30 @@ class SANInVeonTemporal(nn.Module):
         B, C, Z, W, H = occ_feat.shape
         coord_x, coord_y, coord_z = torch.meshgrid(torch.arange(H).to(occ_feat.device),
                                                    torch.arange(W).to(occ_feat.device),
-                                                   torch.arange(Z).to(occ_feat.device))
+                                                   torch.arange(Z).to(occ_feat.device), indexing='ij')
         coord_x = coord_x * grid_config['x'][2] + (grid_config['x'][0] + grid_config['x'][2] / 2)
         coord_y = coord_y * grid_config['y'][2] + (grid_config['y'][0] + grid_config['y'][2] / 2)
         coord_z = coord_z * grid_config['z'][2] + (grid_config['z'][0] + grid_config['z'][2] / 2)
         coord_xyz = torch.stack([coord_x, coord_y, coord_z], dim=-1)
         coord_xyz_flatten = coord_xyz.reshape(-1, 3)
 
-        lidarego2global, lidaregoprev2global = adj_metas
+        lidarego2global, lidaregoprev2global, bda = adj_metas
         points_prevs = []
         for b in range(B):
             lidarego2lidaregoprev = torch.inverse(lidaregoprev2global[b, 0]).matmul(lidarego2global[b, 0])
-            points_prev = coord_xyz_flatten[:, :3].matmul(
-                        lidarego2lidaregoprev[:3, :3].T) + lidarego2lidaregoprev[:3, 3].unsqueeze(0)
+            # Both lifted volumes use the same augmentation A: sample at A T A^-1.
+            rotation = bda[b] @ lidarego2lidaregoprev[:3, :3] @ torch.inverse(bda[b])
+            translation = bda[b] @ lidarego2lidaregoprev[:3, 3]
+            points_prev = coord_xyz_flatten @ rotation.T + translation
             # (B, 3, Z, H, W)
             points_prev = points_prev.reshape(H, W, Z, 3).permute(2, 1, 0, 3)
             points_prevs.append(points_prev)
-            # print(f"Mean coord xyz gap: {(points_prev.reshape(-1, 3) - coord_xyz_flatten).mean(0)}.")
         
         points_prevs = torch.stack(points_prevs, dim=0)
         singular = torch.clone(coord_xyz[0, 0, 0]).detach()
         scale = torch.clone(coord_xyz[-1, -1, -1]).detach() - singular
-        points_prevs = (points_prevs - singular) / scale
-        points_prevs = points_prevs * 2 - 1
+        points_prevs = torch.where(scale > 0, 2 * (points_prevs - singular) /
+                                   scale.clamp_min(1e-8) - 1, 0.)
 
         sampled_occ_feat = F.grid_sample(
             occ_feat,  
