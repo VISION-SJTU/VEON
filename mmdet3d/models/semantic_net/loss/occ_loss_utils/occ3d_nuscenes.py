@@ -204,6 +204,8 @@ def BCE_BinOcc_Loss(pred, target, class_weights, ignore_index=255):
     target_bin = target.clone()
     target_bin[target < 17] = 0
     target_bin[target == 17] = 1
+    if not (target_bin != ignore_index).any():
+        return pred.sum() * 0
     criterion = nn.CrossEntropyLoss(
         weight=class_weights, ignore_index=ignore_index, reduction="mean"
     )
@@ -303,15 +305,16 @@ class Proj2Dto3DLoss(nn.Module):
         # print(kept1.shape, kept1.sum(), abq.sum())
         coor = coor[kept1]
         coor_raw = coor.clone()
-        coor[:, 0] = (coor[:, 0] / ((width - 1) / 2)) - 1
-        coor[:, 1] = (coor[:, 1] / ((height - 1) / 2)) - 1
+        # Match the endpoint pixel centers used by the LSS frustum.
+        coor[:, 0] = 2 * coor[:, 0] / (width - 1) - 1 if width > 1 else 0
+        coor[:, 1] = 2 * coor[:, 1] / (height - 1) - 1 if height > 1 else 0
         coor_raw = coor_raw[:, [1, 0]]
         # coor = coor[:, [1, 0]]
         # coor = torch.rand(coor.shape, device=coor.device) * 2 - 1
 
         map_2d = map_2d[None, :]
         coor_2d = coor[None, None, :]
-        sampled_map = F.grid_sample(map_2d, coor_2d, mode='bilinear', align_corners=False)
+        sampled_map = F.grid_sample(map_2d, coor_2d, mode='bilinear', align_corners=True)
 
         return kept1, sampled_map.squeeze(2).squeeze(0), coor_raw
 
@@ -389,7 +392,7 @@ class Proj2Dto3DLoss(nn.Module):
         spatial_size = (imgs.shape[-2], imgs.shape[-1])
         camera_num = intrins.shape[1]
 
-        loss_det, loss_soft = 0, 0
+        loss_det, loss_soft = pred_feat_occ.sum() * 0, pred_feat_occ.sum() * 0
         for b in range(B):
             # Calculate 2D to 3D features and class maps
             loss_cur_dets, loss_cur_softs = [], []
@@ -419,6 +422,8 @@ class Proj2Dto3DLoss(nn.Module):
                     self.sample_imgfeat_from2d(sem_seg_2d[b, cid], points_img, spatial_size, sem_valid)
                 gt_semantics = voxel_semantics_rsp[valid_lifted_3d]
                 pred_feat_occ_cur = pred_feat_occ[b][valid_lifted_3d].contiguous()
+                if pred_feat_occ_cur.shape[0] == 0:
+                    continue
 
                 # TODO: Visualize projected points
                 # self.visualize_projected_points(imgs[b, cid], coor_2d_raw, tag="proj_curr_{}_{}".format(b, cid))
